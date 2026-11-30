@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 OUTPUT = Path(__file__).resolve().parents[1] / "data" / "status.json"
-USER_AGENT = "github-pages-public-status-dashboard/1.1"
+USER_AGENT = "github-pages-public-status-dashboard/1.2"
 TIMEOUT = 30
 
 
@@ -797,6 +797,141 @@ def gofundme_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     )
 
 
+
+def adobe_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Retrieve Adobe incidents, with RSS/Atom fallback.
+
+    Adobe's status site may return HTML from paths that resemble Atlassian
+    Statuspage JSON endpoints. Those responses are not treated as valid data.
+    """
+    source_id = "adobe"
+    source_name = "Adobe"
+    page_url = "https://status.adobe.com/"
+
+    configured_api = os.getenv("ADOBE_STATUS_API")
+    api_urls = [configured_api] if configured_api else [
+        "https://status.adobe.com/api/v2/incidents.json",
+        "https://status.adobe.com/api/v2/incidents",
+    ]
+
+    api_source, api_events = statuspage_events(
+        source_id,
+        source_name,
+        page_url,
+        api_urls,
+    )
+    if api_source["retrieval_status"] == "available":
+        return api_source, api_events
+
+    configured_feed = os.getenv("ADOBE_STATUS_FEED")
+    feed_urls = [configured_feed] if configured_feed else [
+        "https://status.adobe.com/history.rss",
+        "https://status.adobe.com/rss",
+    ]
+
+    feed_errors: list[str] = []
+    for feed_url in feed_urls:
+        if not feed_url:
+            continue
+
+        try:
+            root = ET.fromstring(
+                get_bytes(
+                    feed_url,
+                    "application/rss+xml, application/atom+xml, text/xml",
+                )
+            )
+        except Exception as exc:
+            feed_errors.append(
+                f"{feed_url}: {type(exc).__name__}: {exc}"
+            )
+            continue
+
+        root_type = local_name(root.tag)
+        if root_type not in {"rss", "feed", "rdf"}:
+            feed_errors.append(
+                f"{feed_url}: response was not an RSS or Atom feed"
+            )
+            continue
+
+        entries = [
+            element
+            for element in root.iter()
+            if local_name(element.tag) in {"item", "entry"}
+        ]
+        events: list[dict[str, Any]] = []
+
+        for index, entry in enumerate(entries):
+            title = clean_text(
+                child_text(entry, {"title"}) or "Adobe status update"
+            )
+            body = clean_text(
+                child_text(entry, {"description", "summary", "content"})
+            )
+            published = parse_time(
+                child_text(entry, {"pubdate", "published", "updated"})
+            )
+            link = child_text(entry, {"link"})
+
+            if not link:
+                for child in list(entry):
+                    if (
+                        local_name(child.tag) == "link"
+                        and child.attrib.get("href")
+                    ):
+                        link = child.attrib["href"]
+                        break
+
+            level, label = severity("", title, body)
+            events.append({
+                "source_id": source_id,
+                "source_name": source_name,
+                "incident_id": (
+                    child_text(entry, {"guid", "id"}) or f"feed-{index}"
+                ),
+                "title": title,
+                "body": body,
+                "published_at": published,
+                "vendor_status": "feed update",
+                "vendor_impact": "",
+                "severity": level,
+                "severity_label": label,
+                "source_url": link or page_url,
+            })
+
+        return (
+            source_record(
+                source_id,
+                source_name,
+                page_url,
+                "available",
+                f"Adobe public feed retrieved successfully; "
+                f"{len(events)} update(s) returned.",
+                feed_url,
+            ),
+            events,
+        )
+
+    detail = " | ".join(feed_errors)
+    message = (
+        "Adobe's public incident endpoints did not provide usable JSON, and "
+        "no usable public RSS/Atom feed was found. Service health is unknown "
+        "from this dashboard; use the original Adobe status page."
+    )
+    if detail:
+        message += f" Feed checks: {detail}"
+
+    return (
+        source_record(
+            source_id,
+            source_name,
+            page_url,
+            "unavailable",
+            message,
+        ),
+        [],
+    )
+
 def main() -> int:
     collectors: list[
         Callable[[], tuple[dict[str, Any], list[dict[str, Any]]]]
@@ -828,18 +963,7 @@ def main() -> int:
                 )
             ],
         ),
-        lambda: statuspage_events(
-            "adobe",
-            "Adobe",
-            "https://status.adobe.com/",
-            [
-                os.getenv(
-                    "ADOBE_STATUS_API",
-                    "https://status.adobe.com/api/v2/incidents.json",
-                ),
-                "https://status.adobe.com/api/v2/incidents",
-            ],
-        ),
+        adobe_events,
     ]
 
     sources: list[dict[str, Any]] = []
