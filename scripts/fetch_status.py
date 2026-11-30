@@ -14,7 +14,6 @@ import json
 import os
 import re
 import sys
-import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -22,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 OUTPUT = Path(__file__).resolve().parents[1] / "data" / "status.json"
-USER_AGENT = "github-pages-public-status-dashboard/1.0"
+USER_AGENT = "github-pages-public-status-dashboard/1.1"
 TIMEOUT = 30
 
 
@@ -41,6 +40,7 @@ def clean_text(value: Any) -> str:
 def parse_time(value: Any) -> str | None:
     if not value:
         return None
+
     raw = str(value).strip()
     try:
         if raw.endswith("Z"):
@@ -52,6 +52,8 @@ def parse_time(value: Any) -> str | None:
     except ValueError:
         try:
             parsed = email.utils.parsedate_to_datetime(str(value))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         except (TypeError, ValueError):
             return None
@@ -70,18 +72,45 @@ def get_json(url: str) -> Any:
     return json.loads(get_bytes(url, "application/json").decode("utf-8"))
 
 
-def severity(impact: Any, title: str = "", body: str = "") -> tuple[int, str]:
-    """Map vendor wording to 1–5 peppers without asserting independent severity."""
+def severity(
+    impact: Any,
+    title: str = "",
+    body: str = "",
+) -> tuple[int | None, str]:
+    """Map vendor wording to 1–5 icons without asserting independent severity."""
     value = " ".join([str(impact or ""), title, body]).lower()
-    if any(word in value for word in ("critical", "catastrophic", "widespread outage")):
+
+    if any(
+        phrase in value
+        for phrase in ("critical", "catastrophic", "widespread outage")
+    ):
         return 5, "critical"
-    if any(word in value for word in ("major", "severe", "outage", "service disruption")):
+
+    if any(
+        phrase in value
+        for phrase in ("major", "severe", "outage", "service disruption")
+    ):
         return 4, "major"
-    if any(word in value for word in ("degraded", "partial", "elevated", "intermittent")):
+
+    if any(
+        phrase in value
+        for phrase in ("degraded", "partial", "elevated", "intermittent")
+    ):
         return 3, "moderate"
-    if any(word in value for word in ("minor", "limited", "small subset")):
+
+    if any(
+        phrase in value
+        for phrase in ("minor", "limited impact", "small subset")
+    ):
         return 2, "minor"
-    return 1, "low/unspecified"
+
+    if any(
+        phrase in value
+        for phrase in ("low", "minimal impact", "informational")
+    ):
+        return 1, "low"
+
+    return None, "unspecified"
 
 
 def source_record(
@@ -108,41 +137,70 @@ def statuspage_events(
     page_url: str,
     api_urls: list[str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    errors = []
+    errors: list[str] = []
     payload = None
     used_url = None
+
     for api_url in api_urls:
+        if not api_url:
+            continue
         try:
             payload = get_json(api_url)
             used_url = api_url
             break
-        except Exception as exc:  # Preserve all candidate failures for diagnostics.
+        except Exception as exc:
             errors.append(f"{api_url}: {type(exc).__name__}: {exc}")
 
     if payload is None:
         return (
             source_record(
-                source_id, source_name, page_url, "unavailable",
-                "Public incident feed could not be retrieved. " + " | ".join(errors)
+                source_id,
+                source_name,
+                page_url,
+                "unavailable",
+                "Public incident feed could not be retrieved. " + " | ".join(errors),
             ),
             [],
         )
 
     incidents = payload.get("incidents", []) if isinstance(payload, dict) else []
+    if not isinstance(incidents, list):
+        incidents = []
+
     events: list[dict[str, Any]] = []
     for incident in incidents:
-        title = clean_text(incident.get("name") or incident.get("title") or "Untitled incident")
+        if not isinstance(incident, dict):
+            continue
+
+        title = clean_text(
+            incident.get("name") or incident.get("title") or "Untitled incident"
+        )
         impact = incident.get("impact")
         vendor_status = clean_text(incident.get("status") or "unknown")
-        incident_url = incident.get("shortlink") or incident.get("url") or page_url
+        incident_url = (
+            incident.get("shortlink")
+            or incident.get("url")
+            or incident.get("html_url")
+            or page_url
+        )
         updates = incident.get("incident_updates") or []
+
+        if not isinstance(updates, list):
+            updates = []
+
         if not updates:
             updates = [{
                 "body": incident.get("body") or incident.get("message") or "",
-                "created_at": incident.get("updated_at") or incident.get("created_at"),
+                "created_at": (
+                    incident.get("updated_at") or incident.get("created_at")
+                ),
                 "status": vendor_status,
             }]
+
         for update in updates:
+            if not isinstance(update, dict):
+                continue
+
             body = clean_text(update.get("body") or update.get("message"))
             level, label = severity(impact, title, body)
             events.append({
@@ -152,10 +210,14 @@ def statuspage_events(
                 "title": title,
                 "body": body,
                 "published_at": parse_time(
-                    update.get("created_at") or update.get("updated_at")
-                    or incident.get("updated_at") or incident.get("created_at")
+                    update.get("created_at")
+                    or update.get("updated_at")
+                    or incident.get("updated_at")
+                    or incident.get("created_at")
                 ),
-                "vendor_status": clean_text(update.get("status") or vendor_status),
+                "vendor_status": clean_text(
+                    update.get("status") or vendor_status
+                ),
                 "vendor_impact": clean_text(impact or ""),
                 "severity": level,
                 "severity_label": label,
@@ -164,7 +226,10 @@ def statuspage_events(
 
     return (
         source_record(
-            source_id, source_name, page_url, "available",
+            source_id,
+            source_name,
+            page_url,
+            "available",
             f"Public incident API retrieved successfully; {len(events)} update(s) returned.",
             used_url,
         ),
@@ -180,12 +245,16 @@ def salesforce_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         "SALESFORCE_STATUS_API",
         "https://api.status.salesforce.com/v1/incidents",
     )
+
     try:
         payload = get_json(api_url)
     except Exception as exc:
         return (
             source_record(
-                source_id, source_name, page_url, "unavailable",
+                source_id,
+                source_name,
+                page_url,
+                "unavailable",
                 f"Public incident API could not be retrieved: {type(exc).__name__}: {exc}",
             ),
             [],
@@ -195,54 +264,90 @@ def salesforce_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         incidents = payload
     elif isinstance(payload, dict):
         incidents = (
-            payload.get("incidents") or payload.get("data")
-            or payload.get("result") or []
+            payload.get("incidents")
+            or payload.get("data")
+            or payload.get("result")
+            or []
         )
     else:
         incidents = []
 
+    if not isinstance(incidents, list):
+        incidents = []
+
     events: list[dict[str, Any]] = []
     for incident in incidents:
+        if not isinstance(incident, dict):
+            continue
+
         title = clean_text(
-            incident.get("title") or incident.get("name")
-            or incident.get("subject") or incident.get("message")
+            incident.get("title")
+            or incident.get("name")
+            or incident.get("subject")
+            or incident.get("message")
             or "Salesforce incident"
         )
         impact = (
-            incident.get("impact") or incident.get("severity")
-            or incident.get("level") or ""
+            incident.get("impact")
+            or incident.get("severity")
+            or incident.get("level")
+            or ""
         )
         vendor_status = clean_text(
             incident.get("status") or incident.get("state") or "unknown"
         )
         incident_id = str(
-            incident.get("id") or incident.get("incidentId")
-            or incident.get("externalId") or ""
+            incident.get("id")
+            or incident.get("incidentId")
+            or incident.get("externalId")
+            or ""
         )
         incident_url = (
-            incident.get("url") or incident.get("link")
-            or (f"{page_url}incidents/{incident_id}" if incident_id else page_url)
+            incident.get("url")
+            or incident.get("link")
+            or (
+                f"{page_url}incidents/{incident_id}"
+                if incident_id
+                else page_url
+            )
         )
         updates = (
-            incident.get("updates") or incident.get("incident_updates")
-            or incident.get("events") or incident.get("IncidentEvents") or []
+            incident.get("updates")
+            or incident.get("incident_updates")
+            or incident.get("events")
+            or incident.get("IncidentEvents")
+            or []
         )
+
+        if not isinstance(updates, list):
+            updates = []
+
         if not updates:
             updates = [{
                 "body": (
                     incident.get("additionalInformation")
-                    or incident.get("description") or incident.get("message") or ""
+                    or incident.get("description")
+                    or incident.get("message")
+                    or ""
                 ),
                 "created_at": (
-                    incident.get("updatedAt") or incident.get("updated_at")
-                    or incident.get("createdAt") or incident.get("created_at")
+                    incident.get("updatedAt")
+                    or incident.get("updated_at")
+                    or incident.get("createdAt")
+                    or incident.get("created_at")
                 ),
                 "status": vendor_status,
             }]
+
         for update in updates:
+            if not isinstance(update, dict):
+                continue
+
             body = clean_text(
-                update.get("body") or update.get("message")
-                or update.get("additionalInformation") or update.get("description")
+                update.get("body")
+                or update.get("message")
+                or update.get("additionalInformation")
+                or update.get("description")
             )
             level, label = severity(impact, title, body)
             events.append({
@@ -252,11 +357,15 @@ def salesforce_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
                 "title": title,
                 "body": body,
                 "published_at": parse_time(
-                    update.get("createdAt") or update.get("created_at")
-                    or update.get("updatedAt") or update.get("updated_at")
+                    update.get("createdAt")
+                    or update.get("created_at")
+                    or update.get("updatedAt")
+                    or update.get("updated_at")
                 ),
                 "vendor_status": clean_text(
-                    update.get("status") or update.get("state") or vendor_status
+                    update.get("status")
+                    or update.get("state")
+                    or vendor_status
                 ),
                 "vendor_impact": clean_text(impact),
                 "severity": level,
@@ -266,9 +375,306 @@ def salesforce_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
     return (
         source_record(
-            source_id, source_name, page_url, "available",
+            source_id,
+            source_name,
+            page_url,
+            "available",
             f"Public incident API retrieved successfully; {len(events)} update(s) returned.",
             api_url,
+        ),
+        events,
+    )
+
+
+def google_workspace_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    source_id = "google-workspace"
+    source_name = "Google Workspace"
+    page_url = "https://www.google.com/appsstatus/dashboard/"
+    api_url = os.getenv(
+        "GOOGLE_WORKSPACE_STATUS_API",
+        "https://www.google.com/appsstatus/dashboard/incidents.json",
+    )
+
+    try:
+        payload = get_json(api_url)
+    except Exception as exc:
+        return (
+            source_record(
+                source_id,
+                source_name,
+                page_url,
+                "unavailable",
+                f"Public incident feed could not be retrieved: {type(exc).__name__}: {exc}",
+            ),
+            [],
+        )
+
+    if isinstance(payload, list):
+        incidents = payload
+    elif isinstance(payload, dict):
+        incidents = payload.get("incidents") or payload.get("data") or []
+    else:
+        incidents = []
+
+    if not isinstance(incidents, list):
+        incidents = []
+
+    events: list[dict[str, Any]] = []
+    for incident in incidents:
+        if not isinstance(incident, dict):
+            continue
+
+        incident_id = str(
+            incident.get("id")
+            or incident.get("incident_id")
+            or incident.get("number")
+            or ""
+        )
+        service_name = clean_text(
+            incident.get("service_name")
+            or incident.get("service")
+            or incident.get("product_name")
+        )
+        external_description = clean_text(
+            incident.get("external_desc")
+            or incident.get("description")
+            or incident.get("title")
+        )
+        title = external_description or (
+            f"{service_name} incident" if service_name else "Google Workspace incident"
+        )
+        impact = (
+            incident.get("severity")
+            or incident.get("status_impact")
+            or incident.get("impact")
+            or ""
+        )
+        vendor_status = clean_text(
+            incident.get("status")
+            or incident.get("status_impact")
+            or ("resolved" if incident.get("end") else "active")
+        )
+        incident_url = (
+            incident.get("url")
+            or incident.get("link")
+            or incident.get("uri")
+            or page_url
+        )
+        updates = incident.get("updates") or []
+
+        if not isinstance(updates, list):
+            updates = []
+
+        if not updates:
+            most_recent = incident.get("most_recent_update")
+            if isinstance(most_recent, dict):
+                updates = [most_recent]
+            else:
+                updates = [{
+                    "text": external_description,
+                    "when": (
+                        incident.get("modified")
+                        or incident.get("end")
+                        or incident.get("begin")
+                        or incident.get("created")
+                    ),
+                    "status": vendor_status,
+                }]
+
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+
+            body = clean_text(
+                update.get("text")
+                or update.get("body")
+                or update.get("message")
+                or external_description
+            )
+            level, label = severity(impact, title, body)
+            events.append({
+                "source_id": source_id,
+                "source_name": source_name,
+                "incident_id": incident_id,
+                "title": title,
+                "body": body,
+                "published_at": parse_time(
+                    update.get("when")
+                    or update.get("created")
+                    or update.get("modified")
+                    or incident.get("modified")
+                    or incident.get("begin")
+                ),
+                "vendor_status": clean_text(
+                    update.get("status") or vendor_status
+                ),
+                "vendor_impact": clean_text(impact),
+                "severity": level,
+                "severity_label": label,
+                "source_url": incident_url,
+            })
+
+    return (
+        source_record(
+            source_id,
+            source_name,
+            page_url,
+            "available",
+            f"Public incident feed retrieved successfully; {len(events)} update(s) returned.",
+            api_url,
+        ),
+        events,
+    )
+
+
+def slack_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    source_id = "slack"
+    source_name = "Slack"
+    page_url = "https://slack-status.com/"
+
+    configured = os.getenv("SLACK_STATUS_API")
+    api_urls = [configured] if configured else [
+        "https://slack-status.com/api/v2.0.0/history",
+        "https://slack-status.com/api/v2.0.0/current",
+    ]
+
+    payload = None
+    used_url = None
+    errors: list[str] = []
+
+    for api_url in api_urls:
+        if not api_url:
+            continue
+        try:
+            payload = get_json(api_url)
+            used_url = api_url
+            break
+        except Exception as exc:
+            errors.append(f"{api_url}: {type(exc).__name__}: {exc}")
+
+    if payload is None:
+        return (
+            source_record(
+                source_id,
+                source_name,
+                page_url,
+                "unavailable",
+                "Slack public API could not be retrieved. " + " | ".join(errors),
+            ),
+            [],
+        )
+
+    if isinstance(payload, dict):
+        incidents = payload.get("incidents")
+        if incidents is None:
+            incidents = payload.get("active_incidents")
+        if incidents is None and payload.get("id"):
+            incidents = [payload]
+    elif isinstance(payload, list):
+        incidents = payload
+    else:
+        incidents = []
+
+    if not isinstance(incidents, list):
+        incidents = []
+
+    events: list[dict[str, Any]] = []
+    for incident in incidents:
+        if not isinstance(incident, dict):
+            continue
+
+        incident_id = str(incident.get("id") or "")
+        title = clean_text(
+            incident.get("title")
+            or incident.get("name")
+            or incident.get("subject")
+            or "Slack incident"
+        )
+        impact = (
+            incident.get("type")
+            or incident.get("impact")
+            or incident.get("severity")
+            or ""
+        )
+        vendor_status = clean_text(
+            incident.get("status") or incident.get("state") or "unknown"
+        )
+        incident_url = (
+            incident.get("url")
+            or incident.get("link")
+            or incident.get("shortlink")
+            or page_url
+        )
+        notes = (
+            incident.get("notes")
+            or incident.get("updates")
+            or incident.get("incident_updates")
+            or []
+        )
+
+        if not isinstance(notes, list):
+            notes = []
+
+        if not notes:
+            notes = [{
+                "body": (
+                    incident.get("description")
+                    or incident.get("message")
+                    or ""
+                ),
+                "date_created": (
+                    incident.get("date_updated")
+                    or incident.get("updated_at")
+                    or incident.get("date_created")
+                    or incident.get("created_at")
+                ),
+                "status": vendor_status,
+            }]
+
+        for note in notes:
+            if not isinstance(note, dict):
+                continue
+
+            body = clean_text(
+                note.get("body")
+                or note.get("text")
+                or note.get("message")
+                or note.get("description")
+            )
+            level, label = severity(impact, title, body)
+            events.append({
+                "source_id": source_id,
+                "source_name": source_name,
+                "incident_id": incident_id,
+                "title": title,
+                "body": body,
+                "published_at": parse_time(
+                    note.get("date_created")
+                    or note.get("created_at")
+                    or note.get("date_updated")
+                    or note.get("updated_at")
+                    or incident.get("date_updated")
+                    or incident.get("updated_at")
+                    or incident.get("date_created")
+                    or incident.get("created_at")
+                ),
+                "vendor_status": clean_text(
+                    note.get("status") or vendor_status
+                ),
+                "vendor_impact": clean_text(impact),
+                "severity": level,
+                "severity_label": label,
+                "source_url": incident_url,
+            })
+
+    return (
+        source_record(
+            source_id,
+            source_name,
+            page_url,
+            "available",
+            f"Slack public API retrieved successfully; {len(events)} update(s) returned.",
+            used_url,
         ),
         events,
     )
@@ -293,38 +699,63 @@ def microsoft_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         "MICROSOFT_STATUS_FEED",
         "https://azure.status.microsoft/en-us/status/feed/",
     )
+
     try:
-        root = ET.fromstring(get_bytes(feed_url, "application/rss+xml, application/atom+xml, text/xml"))
+        root = ET.fromstring(
+            get_bytes(
+                feed_url,
+                "application/rss+xml, application/atom+xml, text/xml",
+            )
+        )
     except Exception as exc:
         return (
             source_record(
-                source_id, source_name, page_url, "unavailable",
-                "Azure public feed could not be retrieved. Microsoft 365 service health "
-                f"generally requires authenticated access. Error: {type(exc).__name__}: {exc}",
+                source_id,
+                source_name,
+                page_url,
+                "unavailable",
+                "Azure public feed could not be retrieved. Microsoft 365 service "
+                "health generally requires authenticated access. "
+                f"Error: {type(exc).__name__}: {exc}",
             ),
             [],
         )
 
     entries = [
-        element for element in root.iter()
+        element
+        for element in root.iter()
         if local_name(element.tag) in {"item", "entry"}
     ]
     events: list[dict[str, Any]] = []
+
     for index, entry in enumerate(entries):
-        title = clean_text(child_text(entry, {"title"}) or "Microsoft Azure status update")
-        body = clean_text(child_text(entry, {"description", "summary", "content"}))
-        published = parse_time(child_text(entry, {"pubdate", "published", "updated"}))
+        title = clean_text(
+            child_text(entry, {"title"}) or "Microsoft Azure status update"
+        )
+        body = clean_text(
+            child_text(entry, {"description", "summary", "content"})
+        )
+        published = parse_time(
+            child_text(entry, {"pubdate", "published", "updated"})
+        )
         link = child_text(entry, {"link"})
+
         if not link:
             for child in list(entry):
-                if local_name(child.tag) == "link" and child.attrib.get("href"):
+                if (
+                    local_name(child.tag) == "link"
+                    and child.attrib.get("href")
+                ):
                     link = child.attrib["href"]
                     break
+
         level, label = severity("", title, body)
         events.append({
             "source_id": source_id,
             "source_name": source_name,
-            "incident_id": child_text(entry, {"guid", "id"}) or f"feed-{index}",
+            "incident_id": (
+                child_text(entry, {"guid", "id"}) or f"feed-{index}"
+            ),
             "title": title,
             "body": body,
             "published_at": published,
@@ -337,9 +768,12 @@ def microsoft_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
     return (
         source_record(
-            source_id, source_name, page_url, "available",
+            source_id,
+            source_name,
+            page_url,
+            "available",
             f"Azure public feed retrieved successfully; {len(events)} update(s) returned. "
-            "This does not show Microsoft 365 service.",
+            "This does not show Microsoft 365 service health.",
             feed_url,
         ),
         events,
@@ -355,61 +789,119 @@ def gofundme_events() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return statuspage_events(
         "gofundme-pro",
         "GoFundMe Pro",
-        os.getenv("GOFUNDME_PRO_STATUS_PAGE", "https://status.gofundme.com/"),
+        os.getenv(
+            "GOFUNDME_PRO_STATUS_PAGE",
+            "https://status.gofundme.com/",
+        ),
         candidates,
     )
 
 
 def main() -> int:
-    collectors: list[Callable[[], tuple[dict[str, Any], list[dict[str, Any]]]]] = [
+    collectors: list[
+        Callable[[], tuple[dict[str, Any], list[dict[str, Any]]]]
+    ] = [
         salesforce_events,
         gofundme_events,
         lambda: statuspage_events(
             "asana",
             "Asana",
             "https://status.asana.com/",
-            [os.getenv("ASANA_STATUS_API", "https://status.asana.com/api/v2/incidents.json")],
+            [
+                os.getenv(
+                    "ASANA_STATUS_API",
+                    "https://status.asana.com/api/v2/incidents.json",
+                )
+            ],
         ),
         microsoft_events,
+        google_workspace_events,
+        slack_events,
+        lambda: statuspage_events(
+            "pantheon",
+            "Pantheon",
+            "https://status.pantheon.io/",
+            [
+                os.getenv(
+                    "PANTHEON_STATUS_API",
+                    "https://status.pantheon.io/api/v2/incidents.json",
+                )
+            ],
+        ),
+        lambda: statuspage_events(
+            "adobe",
+            "Adobe",
+            "https://status.adobe.com/",
+            [
+                os.getenv(
+                    "ADOBE_STATUS_API",
+                    "https://status.adobe.com/api/v2/incidents.json",
+                ),
+                "https://status.adobe.com/api/v2/incidents",
+            ],
+        ),
     ]
 
     sources: list[dict[str, Any]] = []
     incidents: list[dict[str, Any]] = []
+
     for collector in collectors:
         try:
             source, events = collector()
         except Exception as exc:
-            # A programming/parser failure is still represented as unavailable.
             name = getattr(collector, "__name__", "unknown source")
             source = source_record(
-                name, name, "#", "error",
+                name,
+                name,
+                "#",
+                "error",
                 f"Collector failed: {type(exc).__name__}: {exc}",
             )
             events = []
+
         sources.append(source)
         incidents.extend(events)
 
-    incidents.sort(key=lambda item: item.get("published_at") or "", reverse=True)
+    incidents.sort(
+        key=lambda item: item.get("published_at") or "",
+        reverse=True,
+    )
+
     document = {
         "schema_version": 1,
         "generated_at": now_iso(),
         "notice": (
-            "Vendor-published information only. Unavailable retrieval is unknown, not healthy. "
-            "Severity is mapped from vendor wording."
+            "Vendor-published information only. Unavailable retrieval is unknown, "
+            "not healthy. Severity is mapped from vendor wording; unspecified "
+            "severity remains unspecified."
         ),
         "sources": sources,
         "incidents": incidents,
     }
+
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     temporary = OUTPUT.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     temporary.replace(OUTPUT)
 
-    unavailable = [source["name"] for source in sources if source["retrieval_status"] != "available"]
+    unavailable = [
+        source["name"]
+        for source in sources
+        if source["retrieval_status"] != "available"
+    ]
     print(f"Wrote {OUTPUT} with {len(incidents)} updates.")
+
     if unavailable:
-        print("Unavailable sources: " + ", ".join(unavailable), file=sys.stderr)
-    # Complete the publication even if one vendor is down: its unavailable card is essential data.
+        print(
+            "Unavailable sources: " + ", ".join(unavailable),
+            file=sys.stderr,
+        )
+
+    # Complete publication even if a vendor is down. Its unavailable card is
+    # essential dashboard data and must not be represented as healthy.
     return 0
 
 
